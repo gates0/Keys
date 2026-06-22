@@ -1,141 +1,166 @@
 import os
+import secrets
+from datetime import datetime, timedelta, timezone
+from typing import List
 from fastapi import FastAPI, HTTPException, status
 from pydantic import BaseModel
-import psycopg2
-from dotenv import load_dotenv
+import jwt
 
-# Load environment variables locally
-load_dotenv()
+# --- SQLALCHEMY IMPORTS ---
+from sqlalchemy import create_engine, Column, String, Integer, DateTime, Boolean, JSON
+from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import sessionmaker, Session
 
-app = FastAPI(title="Software Activation API")
+# --- CONFIGURATION ---
+SECRET_KEY = "your-super-secret-server-key-keep-it-safe"
+ALGORITHM = "HS256"
 
+# 🔴 PASTE YOUR DATABASE URL HERE
+# Example: "postgresql://user:password@localhost:5432/dbname" or "sqlite:///./test.db"
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-if not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL environment variable is not set")
+# --- DATABASE SETUP ---
+engine = create_engine(DATABASE_URL)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+# --- DATABASE MODEL ---
+class LicenseDB(Base):
+    __tablename__ = "licenses"
+
+    license_key = Column(String, primary_key=True, index=True)
+    is_active = Column(Boolean, default=True)
+    max_devices = Column(Integer, default=1)
+    activated_devices = Column(JSON, default=list)  # Stores desktop hardware IDs as a JSON list
+    expires_at = Column(DateTime(timezone=True))
+
+# Create tables if they do not exist
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="Persistent Bulk Software Licensing API")
+
+# --- HELPER FUNCTION TO SEED DATA ---
+def bulk_generate_keys(db: Session, count: int = 100, max_devices: int = 1, duration_days: int = 365) -> List[str]:
+    """Generates unique keys, checks for duplicates, and saves them to the database."""
+    generated_keys = []
+    expiration = datetime.now(timezone.utc) + timedelta(days=duration_days)
+    
+    for _ in range(count):
+        raw_key = secrets.token_hex(8).upper()
+        formatted_key = "-".join([raw_key[i:i+4] for i in range(0, len(raw_key), 4)])
+        
+        # Prevent collisions (skip if key somehow already exists)
+        existing = db.query(LicenseDB).filter(LicenseDB.license_key == formatted_key).first()
+        if existing:
+            continue
+            
+        db_license = LicenseDB(
+            license_key=formatted_key,
+            is_active=True,
+            max_devices=max_devices,
+            activated_devices=[],
+            expires_at=expiration
+        )
+        db.add(db_license)
+        generated_keys.append(formatted_key)
+        
+    db.commit()
+    return generated_keys
 
 
+# --- DATABASE SEEDING ON STARTUP ---
+@app.on_event("startup")
+def startup_event():
+    """Seeds the DB only if it is completely empty."""
+    db = SessionLocal()
+    try:
+        # Check if we already have licenses so we don't spam the DB on every reboot
+        existing_count = db.query(LicenseDB).count()
+        if existing_count == 0:
+            keys = bulk_generate_keys(db, count=100, max_devices=1, duration_days=365)
+            print("\n" + "="*50)
+            print(f" DATABASE WAS EMPTY. SEEDED {len(keys)} KEYS:")
+            print("="*50)
+            for index, key in enumerate(keys, 1):
+                print(f"{index:03d}: {key}")
+            print("="*50 + "\n")
+        else:
+            print(f"\nDatabase already contains {existing_count} keys. Skipping seeding.\n")
+    finally:
+        db.close()
+
+
+# --- PYDANTIC SCHEMAS ---
 class ActivationRequest(BaseModel):
     license_key: str
+    hardware_id: str
+
+class ActivationResponse(BaseModel):
+    status: str
+    license_token: str
 
 
-def get_connection():
-    return psycopg2.connect(DATABASE_URL)
+# --- ENDPOINTS ---
 
-
-def init_db():
-    """Create table and seed test license keys."""
-    with get_connection() as conn:
-        with conn.cursor() as cursor:
-
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS licenses (
-                    license_key TEXT PRIMARY KEY,
-                    is_activated BOOLEAN DEFAULT FALSE
-                )
-            """)
-
-            test_keys = [
-                "8FQ2M7XK9D4P1LWR",
-                "T6NZ3JY8VQ1C5KMP",
-                "H9R4WX2L7BDF8QTN",
-                "P3K8MZ1VY6JQ4RLC",
-                "D7XT2QNM5K8W1YFH"
-            ]
-
-            for key in test_keys:
-                cursor.execute("""
-                    INSERT INTO licenses (license_key)
-                    VALUES (%s)
-                    ON CONFLICT (license_key) DO NOTHING
-                """, (key,))
-
-        conn.commit()
-
-
-# Run database initialization on startup
-init_db()
-
-
-@app.get("/")
-async def root():
-    return {"status": "online", "message": "Software Activation API is running"}
-
-
-@app.post("/api/activate")
-async def activate_license(request: ActivationRequest):
-
-    key = request.license_key.strip()
-
-    if not key:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Missing license key parameter."
-        )
-
+@app.get("/licenses/list", response_model=List[str])
+def list_available_keys():
+    """Fetches all generated keys directly from the database."""
+    db = SessionLocal()
     try:
-        with get_connection() as conn:
-            with conn.cursor() as cursor:
-
-                cursor.execute(
-                    """
-                    SELECT is_activated
-                    FROM licenses
-                    WHERE license_key = %s
-                    """,
-                    (key,)
-                )
-
-                row = cursor.fetchone()
-
-                if not row:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Invalid license key."
-                    )
-
-                is_activated = row[0]
-
-                # First activation
-                if not is_activated:
-                    cursor.execute(
-                        """
-                        UPDATE licenses
-                        SET is_activated = TRUE
-                        WHERE license_key = %s
-                        """,
-                        (key,)
-                    )
-
-                    conn.commit()
-
-                    return {
-                        "status": "success",
-                        "message": "Activation successful!"
-                    }
-
-                # Already activated
-                return {
-                    "status": "success",
-                    "message": "License verified successfully!"
-                }
-
-    except HTTPException:
-        raise
-
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Database error: {str(e)}"
-        )
+        licenses = db.query(LicenseDB.license_key).all()
+        return [lic.license_key for lic in licenses]
+    finally:
+        db.close()
 
 
-if __name__ == "__main__":
-    import uvicorn
+@app.post("/licenses/activate", response_model=ActivationResponse)
+def activate_license(payload: ActivationRequest):
+    """Checks the database, pairs hardware, updates record, and signs token."""
+    lic_key = payload.license_key.strip()
+    hw_id = payload.hardware_id.strip()
 
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=int(os.getenv("PORT", 8000)),
-        reload=True
-    )
+    db = SessionLocal()
+    try:
+        # 1. Verify key exists in DB
+        lic = db.query(LicenseDB).filter(LicenseDB.license_key == lic_key).first()
+        if not lic:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invalid license key.")
+            
+        # 2. Check status and expiration
+        if not lic.is_active:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This license has been disabled.")
+            
+        # Ensure timezone comparison matches database format
+        current_time = datetime.now(timezone.utc)
+        if lic.expires_at.replace(tzinfo=timezone.utc) < current_time:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This license has expired.")
+
+        # 3. Check hardware pairing limits
+        # SQLalchemy forces us to make a copy of JSON lists to track changes properly
+        devices = list(lic.activated_devices)
+        
+        if hw_id not in devices:
+            if len(devices) >= lic.max_devices:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Device limit reached for this key.")
+            
+            # Bind the client's hardware machine to this key
+            devices.append(hw_id)
+            lic.activated_devices = devices
+            db.commit() # Save changes to database
+
+        # 4. Generate signed cryptographic web token
+        token_payload = {
+            "lic": lic_key,
+            "hw": hw_id,
+            "exp": int(lic.expires_at.timestamp()),
+            "iss": "ManualLicensingServer"
+        }
+        
+        signed_jwt = jwt.encode(token_payload, SECRET_KEY, algorithm=ALGORITHM)
+
+        return {
+            "status": "activated",
+            "license_token": signed_jwt
+        }
+    finally:
+        db.close()
